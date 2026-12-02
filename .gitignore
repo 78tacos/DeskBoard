@@ -13,5 +13,6 @@ ca.pem
 
 # Temporary files
 *.tmp
+*.lock
 *.log
 node_modules/
