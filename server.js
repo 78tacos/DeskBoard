@@ -19,8 +19,16 @@ const PROVIDERS = ["openai", "anthropic", "claude-code", "desktop"];
 const ALLOWED_HOSTS = new Set(["127.0.0.1:" + PORT, "localhost:" + PORT]);
 
 /* ---------- AI config (config.json, never sent to the browser) ---------- */
-function readConfig() { return store.readJson(store.FILES.config, {}); }
-function writeConfig(cfg) { store.writeJson(store.FILES.config, cfg); }
+function readConfig() {
+  const cfg = store.readJson(store.FILES.config, {});
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
+    const err = new Error("Failed to parse config.json: expected a JSON object");
+    err.code = "EJSONPARSE";
+    throw err;
+  }
+  return cfg;
+}
+function writeConfig(cfg) { store.withLock(store.FILES.config, () => store.writeJson(store.FILES.config, cfg)); }
 function getKey(a) { return a.apiKeyEnv ? process.env[a.apiKeyEnv] : a.apiKey; }
 
 function findClaudeExe() {
@@ -111,11 +119,21 @@ function viaClaudeCode(a, messages, signal) {
 // Claude Desktop answers through a request queue (see mcp-server.js and CLAUDE.md).
 async function viaDesktop(messages, signal, kind) {
   const id = store.uid();
-  const r = store.readRequests();
-  r.requests.push({ id, kind: kind || "ask", prompt: messages.map((m) => m.content).join("\n\n"), status: "pending", createdAt: Date.now() });
-  store.writeRequests(r);
+  store.updateRequests((r) => {
+    r.requests.push({ id, kind: kind || "ask", prompt: messages.map((m) => m.content).join("\n\n"), status: "pending", createdAt: Date.now() });
+  });
   const deadline = Date.now() + 15 * 60000;
-  const mark = (status) => { const x = store.readRequests(); const q = x.requests.find((y) => y.id === id); if (q && q.status === "pending") { q.status = status; q.updatedAt = Date.now(); store.writeRequests(x); } };
+  const mark = (status) => {
+    store.withLock(store.FILES.requests, () => {
+      const x = store.readRequests();
+      const q = x.requests.find((y) => y.id === id);
+      if (q && q.status === "pending") {
+        q.status = status;
+        q.updatedAt = Date.now();
+        store.writeRequests(x);
+      }
+    });
+  };
   for (;;) {
     if (signal.aborted) { mark("cancelled"); throw new AiError("Cancelled.", 499); }
     const q = store.readRequests().requests.find((y) => y.id === id);
@@ -179,13 +197,14 @@ async function callAI(messages, signal, kind) {
 let collecting = null;
 function runCollect() {
   if (collecting) return collecting;
-  collecting = collector.collect({ projects: store.readData().projects, config: readConfig().collect || {} })
-    .then((r) => { store.writeJson(store.FILES.collected, r); return r; })
-    .catch((e) => { console.error("collect failed:", e.message); return store.readJson(store.FILES.collected, { scannedAt: 0, scripts: [], chats: [] }); })
+  collecting = Promise.resolve()
+    .then(() => collector.collect({ projects: store.readData().projects, config: readConfig().collect || {} }))
+    .then((r) => { store.withLock(store.FILES.collected, () => store.writeJson(store.FILES.collected, r)); return r; })
+    .catch((e) => { console.error("collect failed:", e.message); return readCollected(); })
     .then((r) => { collecting = null; return r; });
   return collecting;
 }
-function readCollected() { return store.readJson(store.FILES.collected, { scannedAt: 0, scripts: [], chats: [], roots: [] }); }
+function readCollected() { return store.readJson(store.FILES.collected, { scannedAt: 0, scripts: [], chats: [], roots: [] }, { ignoreErrors: true }); }
 
 /* ---------- opening things (Explorer / VS Code) ---------- */
 function launch(exe, args) {
@@ -299,7 +318,7 @@ function readBody(req, res, limit, cb) {
   req.on("end", () => {
     let parsed;
     try { parsed = JSON.parse(raw || "{}"); } catch (e) { return json(res, 400, { error: "Bad JSON." }); }
-    cb(parsed);
+    try { cb(parsed); } catch (e) { if (!res.headersSent) json(res, 500, { error: e.message || "Internal server error." }); }
   });
 }
 function withAbort(req, res) {
@@ -309,118 +328,138 @@ function withAbort(req, res) {
 }
 
 const server = http.createServer((req, res) => {
-  const url = req.url.split("?")[0];
+  try {
+    const url = req.url.split("?")[0];
 
-  // Only this machine's own page may use the server (blocks DNS rebinding and other websites).
-  if (!ALLOWED_HOSTS.has(req.headers.host)) return send(res, 403, "Forbidden", "text/plain");
-  if (url.startsWith("/api/")) {
-    const origin = req.headers.origin;
-    if (req.headers["x-deskboard"] !== "1" || (origin && !ALLOWED_HOSTS.has(origin.replace(/^https?:\/\//, "")))) {
-      return json(res, 403, { error: "Forbidden." });
-    }
-  }
-
-  if (url === "/" || url === "/index.html") {
-    return fs.readFile(INDEX, (err, buf) => err ? send(res, 500, "index.html missing", "text/plain") : send(res, 200, buf, "text/html; charset=utf-8"));
-  }
-
-  if (url === "/docs") { res.writeHead(301, { Location: "/docs/" }); return res.end(); }
-  if (url.startsWith("/docs/")) {
-    const rel = url === "/docs/" ? "index.html" : url.slice(6);
-    if (!/^[A-Za-z0-9._-]+\.html$/.test(rel)) return send(res, 404, "Not found", "text/plain");
-    return fs.readFile(path.join(__dirname, "docs", "html", rel), (err, buf) => err ? send(res, 404, "Not found. Run node docs\\build-docs.js to build the docs.", "text/plain") : send(res, 200, buf, "text/html; charset=utf-8"));
-  }
-  if (url === "/api/data" && req.method === "GET") return json(res, 200, { mtime: store.dataMtime(), data: store.readData() });
-
-  if (url === "/api/data" && req.method === "PUT") {
-    return readBody(req, res, 5e6, (body) => {
-      if (Number(req.headers["x-base-mtime"]) !== store.dataMtime()) return json(res, 409, { mtime: store.dataMtime(), data: store.readData() });
-      store.writeData(body);
-      json(res, 200, { mtime: store.dataMtime() });
-    });
-  }
-
-  if (url === "/api/collected" && req.method === "GET") return json(res, 200, Object.assign({ collecting: !!collecting }, readCollected()));
-  if (url === "/api/collect" && req.method === "POST") return runCollect().then((r) => json(res, 200, r));
-
-  if (url === "/api/open" && req.method === "POST") {
-    return readBody(req, res, 1e4, (b) => { const r = openThing(b); json(res, r.status, r.error ? { error: r.error } : { ok: true }); });
-  }
-
-  if (url === "/api/apps/status" && req.method === "GET") {
-    const apps = store.readData().apps;
-    return Promise.all(apps.map((a) => { const port = appPort(a); return port ? probe(port).then((up) => [a.id, up]) : Promise.resolve([a.id, null]); }))
-      .then((rows) => json(res, 200, Object.fromEntries(rows)));
-  }
-
-  if (url === "/api/app/start" && req.method === "POST") {
-    return readBody(req, res, 1e4, (b) => {
-      const a = store.readData().apps.find((x) => x.id === b.id);
-      if (!a) return json(res, 404, { error: "That app isn't on the board." });
-      const p = resolveStart(a);
-      if (!startable(p)) return json(res, 404, { error: "The start script wasn't found, or it isn't allowed. It must be a .cmd, .bat, .ps1, .vbs or .exe inside your user folder." });
-      const port = appPort(a);
-      (port ? probe(port) : Promise.resolve(false)).then((up) => {
-        if (up) { if (b.open && LOCAL_URL.test(a.url || "")) launch("explorer.exe", [a.url]); return json(res, 200, { ok: true, already: true }); }
-        spawnStart(p);
-        if (b.open) openWhenUp(a);
-        json(res, 200, { ok: true, starting: true });
-      });
-    });
-  }
-
-  if (url === "/api/ai/status" && req.method === "GET") return json(res, 200, aiStatus());
-
-  if (url === "/api/ai/config" && req.method === "PUT") {
-    return readBody(req, res, 1e5, (b) => {
-      const cfg = readConfig();
-      if (b.clear === true) { delete cfg.ai; writeConfig(cfg); return json(res, 200, aiStatus()); }
-      if (!PROVIDERS.includes(b.provider)) return json(res, 400, { error: "Unknown provider type." });
-      const prev = cfg.ai || {};
-      const next = Object.assign({}, prev, { provider: b.provider, verified: false });
-      if (b.provider === "openai" || b.provider === "anthropic") {
-        let base;
-        try { base = new URL(String(b.baseUrl)); } catch (e) { return json(res, 400, { error: "Enter a full base URL, such as https://api.example.com/v1." }); }
-        if (base.protocol !== "https:" && base.protocol !== "http:") return json(res, 400, { error: "The base URL must start with http:// or https://." });
-        const model = String(b.model || "").trim();
-        if (!model) return json(res, 400, { error: "Enter a model name." });
-        next.baseUrl = base.toString().replace(/\/+$/, "");
-        next.model = model;
-      } else {
-        next.baseUrl = "";
-        next.model = String(b.model || "").trim();
-        delete next.apiKey; delete next.apiKeyEnv;
-        if (b.provider === "desktop") next.verified = true; // nothing to test: sessions answer when they next look
+    // Only this machine's own page may use the server (blocks DNS rebinding and other websites).
+    if (!ALLOWED_HOSTS.has(req.headers.host)) return send(res, 403, "Forbidden", "text/plain");
+    if (url.startsWith("/api/")) {
+      const origin = req.headers.origin;
+      if (req.headers["x-deskboard"] !== "1" || (origin && !ALLOWED_HOSTS.has(origin.replace(/^https?:\/\//, "")))) {
+        return json(res, 403, { error: "Forbidden." });
       }
-      if ((b.provider === "openai" || b.provider === "anthropic") && typeof b.apiKey === "string" && b.apiKey.trim()) { next.apiKey = b.apiKey.trim(); delete next.apiKeyEnv; }
-      cfg.ai = next;
-      writeConfig(cfg);
-      json(res, 200, aiStatus());
-    });
-  }
+    }
 
-  if (url === "/api/ai/test" && req.method === "POST") {
-    const ctl = withAbort(req, res);
-    callAI([{ role: "user", content: "Reply with the single word: ok" }], ctl.signal, "test").then(() => {
-      const cfg = readConfig();
-      if (cfg.ai) { cfg.ai.verified = true; writeConfig(cfg); }
-      json(res, 200, aiStatus());
-    }).catch((e) => json(res, e.status || 500, { error: e.message }));
-    return;
-  }
+    if (url === "/" || url === "/index.html") {
+      return fs.readFile(INDEX, (err, buf) => err ? send(res, 500, "index.html missing", "text/plain") : send(res, 200, buf, "text/html; charset=utf-8"));
+    }
 
-  if (url === "/api/ai/chat" && req.method === "POST") {
-    return readBody(req, res, 4e5, (b) => {
-      const msgs = Array.isArray(b.messages) ? b.messages : [];
-      const ok = msgs.length && msgs.every((m) => m && ["user", "assistant", "system"].includes(m.role) && typeof m.content === "string" && m.content);
-      if (!ok || msgs[msgs.length - 1].role !== "user") return json(res, 400, { error: "Bad messages." });
-      if (msgs.reduce((n, m) => n + m.content.length, 0) > 200000) return json(res, 413, { error: "That is too much text to send." });
+    if (url === "/docs") { res.writeHead(301, { Location: "/docs/" }); return res.end(); }
+    if (url.startsWith("/docs/")) {
+      const rel = url === "/docs/" ? "index.html" : url.slice(6);
+      if (!/^[A-Za-z0-9._-]+\.html$/.test(rel)) return send(res, 404, "Not found", "text/plain");
+      return fs.readFile(path.join(__dirname, "docs", "html", rel), (err, buf) => err ? send(res, 404, "Not found. Run node docs\\build-docs.js to build the docs.", "text/plain") : send(res, 200, buf, "text/html; charset=utf-8"));
+    }
+    if (url === "/api/data" && req.method === "GET") {
+      const snap = store.withLock(store.FILES.data, () => ({ mtime: store.dataMtime(), data: store.readData() }));
+      return json(res, 200, snap);
+    }
+
+    if (url === "/api/data" && req.method === "PUT") {
+      return readBody(req, res, 5e6, (body) => {
+        if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { error: "Bad JSON." });
+        const result = store.withLock(store.FILES.data, () => {
+          const currentMtime = store.dataMtime();
+          if (Number(req.headers["x-base-mtime"]) !== currentMtime) {
+            return { status: 409, payload: { mtime: currentMtime, data: store.readData() } };
+          }
+          store.writeData(body);
+          return { status: 200, payload: { mtime: store.dataMtime() } };
+        });
+        json(res, result.status, result.payload);
+      });
+    }
+
+    if (url === "/api/collected" && req.method === "GET") return json(res, 200, Object.assign({ collecting: !!collecting }, readCollected()));
+    if (url === "/api/collect" && req.method === "POST") return runCollect().then((r) => json(res, 200, r));
+
+    if (url === "/api/open" && req.method === "POST") {
+      return readBody(req, res, 1e4, (b) => { const r = openThing(b); json(res, r.status, r.error ? { error: r.error } : { ok: true }); });
+    }
+
+    if (url === "/api/apps/status" && req.method === "GET") {
+      const apps = store.readData().apps;
+      return Promise.all(apps.map((a) => { const port = appPort(a); return port ? probe(port).then((up) => [a.id, up]) : Promise.resolve([a.id, null]); }))
+        .then((rows) => json(res, 200, Object.fromEntries(rows)));
+    }
+
+    if (url === "/api/app/start" && req.method === "POST") {
+      return readBody(req, res, 1e4, (b) => {
+        const a = store.readData().apps.find((x) => x.id === b.id);
+        if (!a) return json(res, 404, { error: "That app isn't on the board." });
+        const p = resolveStart(a);
+        if (!startable(p)) return json(res, 404, { error: "The start script wasn't found, or it isn't allowed. It must be a .cmd, .bat, .ps1, .vbs or .exe inside your user folder." });
+        const port = appPort(a);
+        (port ? probe(port) : Promise.resolve(false)).then((up) => {
+          if (up) { if (b.open && LOCAL_URL.test(a.url || "")) launch("explorer.exe", [a.url]); return json(res, 200, { ok: true, already: true }); }
+          spawnStart(p);
+          if (b.open) openWhenUp(a);
+          json(res, 200, { ok: true, starting: true });
+        });
+      });
+    }
+
+    if (url === "/api/ai/status" && req.method === "GET") return json(res, 200, aiStatus());
+
+    if (url === "/api/ai/config" && req.method === "PUT") {
+      return readBody(req, res, 1e5, (b) => {
+        const outcome = store.withLock(store.FILES.config, () => {
+          const cfg = readConfig();
+          if (b.clear === true) { delete cfg.ai; writeConfig(cfg); return { status: 200 }; }
+          if (!PROVIDERS.includes(b.provider)) return { status: 400, error: "Unknown provider type." };
+          const prev = cfg.ai || {};
+          const next = Object.assign({}, prev, { provider: b.provider, verified: false });
+          if (b.provider === "openai" || b.provider === "anthropic") {
+            let base;
+            try { base = new URL(String(b.baseUrl)); } catch (e) { return { status: 400, error: "Enter a full base URL, such as https://api.example.com/v1." }; }
+            if (base.protocol !== "https:" && base.protocol !== "http:") return { status: 400, error: "The base URL must start with http:// or https://." };
+            const model = String(b.model || "").trim();
+            if (!model) return { status: 400, error: "Enter a model name." };
+            next.baseUrl = base.toString().replace(/\/+$/, "");
+            next.model = model;
+          } else {
+            next.baseUrl = "";
+            next.model = String(b.model || "").trim();
+            delete next.apiKey; delete next.apiKeyEnv;
+            if (b.provider === "desktop") next.verified = true; // nothing to test: sessions answer when they next look
+          }
+          if ((b.provider === "openai" || b.provider === "anthropic") && typeof b.apiKey === "string" && b.apiKey.trim()) { next.apiKey = b.apiKey.trim(); delete next.apiKeyEnv; }
+          cfg.ai = next;
+          writeConfig(cfg);
+          return { status: 200 };
+        });
+        if (outcome.error) return json(res, outcome.status, { error: outcome.error });
+        json(res, 200, aiStatus());
+      });
+    }
+
+    if (url === "/api/ai/test" && req.method === "POST") {
       const ctl = withAbort(req, res);
-      callAI(msgs, ctl.signal, typeof b.kind === "string" ? b.kind.slice(0, 40) : "ask").then((text) => json(res, 200, { text })).catch((e) => json(res, e.status || 500, { error: e.message }));
-    });
-  }
+      callAI([{ role: "user", content: "Reply with the single word: ok" }], ctl.signal, "test").then(() => {
+        store.withLock(store.FILES.config, () => {
+          const cfg = readConfig();
+          if (cfg.ai) { cfg.ai.verified = true; writeConfig(cfg); }
+        });
+        json(res, 200, aiStatus());
+      }).catch((e) => json(res, e.status || 500, { error: e.message }));
+      return;
+    }
 
-  send(res, 404, "Not found", "text/plain");
+    if (url === "/api/ai/chat" && req.method === "POST") {
+      return readBody(req, res, 4e5, (b) => {
+        const msgs = Array.isArray(b.messages) ? b.messages : [];
+        const ok = msgs.length && msgs.every((m) => m && ["user", "assistant", "system"].includes(m.role) && typeof m.content === "string" && m.content);
+        if (!ok || msgs[msgs.length - 1].role !== "user") return json(res, 400, { error: "Bad messages." });
+        if (msgs.reduce((n, m) => n + m.content.length, 0) > 200000) return json(res, 413, { error: "That is too much text to send." });
+        const ctl = withAbort(req, res);
+        callAI(msgs, ctl.signal, typeof b.kind === "string" ? b.kind.slice(0, 40) : "ask").then((text) => json(res, 200, { text })).catch((e) => json(res, e.status || 500, { error: e.message }));
+      });
+    }
+
+    send(res, 404, "Not found", "text/plain");
+  } catch (e) {
+    if (!res.headersSent) json(res, 500, { error: e.message || "Internal server error." });
+  }
 });
 
 server.on("error", (e) => {

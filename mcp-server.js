@@ -56,7 +56,7 @@ function normItems(items) {
 }
 function summary() {
   const d = store.readData();
-  const col = store.readJson(store.FILES.collected, { scripts: [], chats: [], scannedAt: 0 });
+  const col = store.readJson(store.FILES.collected, { scripts: [], chats: [], scannedAt: 0 }, { ignoreErrors: true });
   const pname = (id) => (d.projects.find((p) => p.id === id) || {}).name || null;
   const req = store.readRequests();
   return {
@@ -76,7 +76,6 @@ function call(name, args) {
   store.touchHeartbeat();
   if (name === "deskboard_get") return summary();
   if (name === "deskboard_add") {
-    const d = store.readData();
     if (!COLL.includes(args.collection)) throw new Error("Unknown collection.");
     const item = Object.assign({}, args.item || {});
     if (args.collection === "todos") { if (!item.title) throw new Error("A task needs a title."); item.done = false; item.priority = item.priority || "normal"; }
@@ -87,30 +86,33 @@ function call(name, args) {
     if (args.collection === "checklists") { if (!item.title) throw new Error("A checklist needs a title."); item.items = normItems(item.items); item.source = item.source || "Claude"; item.updatedAt = Date.now(); }
     item.id = item.id || store.uid();
     item.createdAt = Date.now();
-    d[args.collection].push(item);
-    store.writeData(d);
-    return { ok: true, id: item.id };
+    return store.updateData((d) => {
+      d[args.collection].push(item);
+      return { ok: true, id: item.id };
+    });
   }
   if (name === "deskboard_update") {
-    const d = store.readData();
-    const item = (d[args.collection] || []).find((x) => x.id === args.id);
-    if (!item) throw new Error("No item with that id.");
-    const fields = Object.assign({}, args.fields || {});
-    if (args.collection === "checklists") { if ("items" in fields) fields.items = normItems(fields.items); fields.updatedAt = Date.now(); }
-    Object.assign(item, fields, { id: item.id });
-    store.writeData(d);
-    return { ok: true };
+    if (!COLL.includes(args.collection)) throw new Error("Unknown collection.");
+    return store.updateData((d) => {
+      const item = (d[args.collection] || []).find((x) => x.id === args.id);
+      if (!item) throw new Error("No item with that id.");
+      const fields = Object.assign({}, args.fields || {});
+      if (args.collection === "checklists") { if ("items" in fields) fields.items = normItems(fields.items); fields.updatedAt = Date.now(); }
+      Object.assign(item, fields, { id: item.id });
+      return { ok: true };
+    });
   }
   if (name === "deskboard_delete") {
-    const d = store.readData();
-    const before = (d[args.collection] || []).length;
-    d[args.collection] = (d[args.collection] || []).filter((x) => x.id !== args.id);
-    if (d[args.collection].length === before) throw new Error("No item with that id.");
-    store.writeData(d);
-    return { ok: true };
+    if (!COLL.includes(args.collection)) throw new Error("Unknown collection.");
+    return store.updateData((d) => {
+      const before = (d[args.collection] || []).length;
+      d[args.collection] = (d[args.collection] || []).filter((x) => x.id !== args.id);
+      if (d[args.collection].length === before) throw new Error("No item with that id.");
+      return { ok: true };
+    });
   }
   if (name === "deskboard_collected") {
-    const col = store.readJson(store.FILES.collected, { scripts: [], chats: [] });
+    const col = store.readJson(store.FILES.collected, { scripts: [], chats: [] }, { ignoreErrors: true });
     const lim = Math.max(1, Math.min(200, Number(args.limit) || 40));
     return (args.kind === "chats" ? col.chats : col.scripts).slice(0, lim);
   }
@@ -118,13 +120,13 @@ function call(name, args) {
     return store.readRequests().requests.filter((r) => r.status === "pending").map((r) => ({ id: r.id, kind: r.kind, createdAt: r.createdAt, prompt: r.prompt }));
   }
   if (name === "deskboard_answer") {
-    const r = store.readRequests();
-    const q = r.requests.find((x) => x.id === args.id);
-    if (!q) throw new Error("No request with that id.");
-    if (q.status !== "pending") throw new Error("That request is no longer pending (" + q.status + ").");
-    q.status = "answered"; q.answer = String(args.text); q.updatedAt = Date.now();
-    store.writeRequests(r);
-    return { ok: true };
+    return store.updateRequests((r) => {
+      const q = r.requests.find((x) => x.id === args.id);
+      if (!q) throw new Error("No request with that id.");
+      if (q.status !== "pending") throw new Error("That request is no longer pending (" + q.status + ").");
+      q.status = "answered"; q.answer = String(args.text); q.updatedAt = Date.now();
+      return { ok: true };
+    });
   }
   throw new Error("Unknown tool.");
 }
@@ -132,34 +134,38 @@ function call(name, args) {
 function reply(id, result) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n"); }
 function fail(id, code, message) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }) + "\n"); }
 
-let buf = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
-  buf += chunk;
-  let i;
-  while ((i = buf.indexOf("\n")) >= 0) {
-    const line = buf.slice(0, i).trim();
-    buf = buf.slice(i + 1);
-    if (!line) continue;
-    let msg;
-    try { msg = JSON.parse(line); } catch (e) { continue; }
-    if (msg.id === undefined) continue; // notifications need no reply
-    if (msg.method === "initialize") {
-      reply(msg.id, { protocolVersion: (msg.params && msg.params.protocolVersion) || "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "deskboard", version: "1.0.0" } });
-    } else if (msg.method === "tools/list") {
-      reply(msg.id, { tools: TOOLS });
-    } else if (msg.method === "tools/call") {
-      try {
-        const out = call(msg.params.name, msg.params.arguments || {});
-        reply(msg.id, { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] });
-      } catch (e) {
-        reply(msg.id, { content: [{ type: "text", text: "Error: " + e.message }], isError: true });
+if (require.main === module) {
+  let buf = "";
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    buf += chunk;
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch (e) { continue; }
+      if (msg.id === undefined) continue; // notifications need no reply
+      if (msg.method === "initialize") {
+        reply(msg.id, { protocolVersion: (msg.params && msg.params.protocolVersion) || "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "deskboard", version: "1.0.0" } });
+      } else if (msg.method === "tools/list") {
+        reply(msg.id, { tools: TOOLS });
+      } else if (msg.method === "tools/call") {
+        try {
+          const out = call(msg.params.name, msg.params.arguments || {});
+          reply(msg.id, { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] });
+        } catch (e) {
+          reply(msg.id, { content: [{ type: "text", text: "Error: " + e.message }], isError: true });
+        }
+      } else if (msg.method === "ping") {
+        reply(msg.id, {});
+      } else {
+        fail(msg.id, -32601, "Method not found");
       }
-    } else if (msg.method === "ping") {
-      reply(msg.id, {});
-    } else {
-      fail(msg.id, -32601, "Method not found");
     }
-  }
-});
-process.stdin.on("end", () => process.exit(0));
+  });
+  process.stdin.on("end", () => process.exit(0));
+}
+
+module.exports = { call, TOOLS };
