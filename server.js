@@ -256,22 +256,60 @@ function openThing(b) {
 /* ---------- apps (the Launcher tab) ---------- */
 const START_EXT = [".cmd", ".bat", ".ps1", ".vbs", ".exe"];
 const LOCAL_URL = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i;
+function isPlainObject(v) {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+function validPort(v) {
+  if (v === "" || v === null || v === undefined || typeof v === "boolean") return 0;
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 0;
+}
 function appPort(a) {
-  if (Number(a.port) > 0) return Number(a.port);
-  try {
-    const u = new URL(a.url);
-    if (/^(127\.0\.0\.1|localhost)$/.test(u.hostname)) return Number(u.port) || (u.protocol === "https:" ? 443 : 80);
-  } catch (e) { /* no url */ }
+  if (!isPlainObject(a)) return 0;
+  const explicit = validPort(a.port);
+  if (explicit) return explicit;
+  if (typeof a.url === "string" && a.url) {
+    try {
+      const u = new URL(a.url);
+      if (/^(127\.0\.0\.1|localhost)$/.test(u.hostname)) {
+        return u.port ? validPort(u.port) : (u.protocol === "https:" ? 443 : 80);
+      }
+    } catch (e) { /* no url */ }
+  }
   return 0;
 }
 function probe(port) {
+  const safePort = validPort(port);
+  if (!safePort) return Promise.resolve(false);
   return new Promise((resolve) => {
-    const s = net.connect({ host: "127.0.0.1", port });
-    const done = (v) => { s.destroy(); resolve(v); };
-    s.setTimeout(400, () => done(false));
-    s.on("connect", () => done(true));
-    s.on("error", () => done(false));
+    let settled = false;
+    let s;
+    const done = (v) => {
+      if (settled) return;
+      settled = true;
+      if (s) s.destroy();
+      resolve(v);
+    };
+    try {
+      s = net.connect({ host: "127.0.0.1", port: safePort });
+      s.setTimeout(400, () => done(false));
+      s.on("connect", () => done(true));
+      s.on("error", () => done(false));
+    } catch (e) {
+      done(false);
+    }
   });
+}
+function validateBoardPayload(body) {
+  if (!isPlainObject(body)) return "Body must be a JSON object.";
+  for (const col of store.COLS) {
+    if (body[col] === undefined) continue;
+    if (!Array.isArray(body[col])) return `Collection "${col}" must be an array.`;
+    for (const item of body[col]) {
+      if (!isPlainObject(item)) return `Every item in "${col}" must be an object.`;
+    }
+  }
+  return null;
 }
 function resolveStart(a) {
   if (!a || !a.start) return "";
@@ -302,7 +340,7 @@ function openWhenUp(a) {
     probe(port).then((up) => {
       if (up) { clearInterval(t); launch("explorer.exe", [a.url]); }
       else if (tries > 60) clearInterval(t);
-    });
+    }).catch(() => { clearInterval(t); });
   }, 500);
 }
 
@@ -314,10 +352,21 @@ function send(res, status, body, type) {
 function json(res, status, obj) { send(res, status, JSON.stringify(obj)); }
 function readBody(req, res, limit, cb) {
   let raw = "";
-  req.on("data", (c) => { raw += c; if (raw.length > limit) req.destroy(); });
+  let tooLarge = false;
+  req.on("data", (c) => {
+    if (tooLarge) return;
+    raw += c;
+    if (raw.length > limit) {
+      tooLarge = true;
+      json(res, 413, { error: "Payload too large." });
+      req.destroy();
+    }
+  });
   req.on("end", () => {
+    if (tooLarge || res.headersSent) return;
     let parsed;
     try { parsed = JSON.parse(raw || "{}"); } catch (e) { return json(res, 400, { error: "Bad JSON." }); }
+    if (!isPlainObject(parsed)) return json(res, 400, { error: "Expected a JSON object." });
     try { cb(parsed); } catch (e) { if (!res.headersSent) json(res, 500, { error: e.message || "Internal server error." }); }
   });
 }
@@ -357,7 +406,8 @@ const server = http.createServer((req, res) => {
 
     if (url === "/api/data" && req.method === "PUT") {
       return readBody(req, res, 5e6, (body) => {
-        if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { error: "Bad JSON." });
+        const shapeErr = validateBoardPayload(body);
+        if (shapeErr) return json(res, 400, { error: shapeErr });
         const result = store.withLock(store.FILES.data, () => {
           const currentMtime = store.dataMtime();
           if (Number(req.headers["x-base-mtime"]) !== currentMtime) {
@@ -371,21 +421,29 @@ const server = http.createServer((req, res) => {
     }
 
     if (url === "/api/collected" && req.method === "GET") return json(res, 200, Object.assign({ collecting: !!collecting }, readCollected()));
-    if (url === "/api/collect" && req.method === "POST") return runCollect().then((r) => json(res, 200, r));
+    if (url === "/api/collect" && req.method === "POST") {
+      return runCollect()
+        .then((r) => json(res, 200, r))
+        .catch((e) => { if (!res.headersSent) json(res, 500, { error: e.message || "Collection failed." }); });
+    }
 
     if (url === "/api/open" && req.method === "POST") {
       return readBody(req, res, 1e4, (b) => { const r = openThing(b); json(res, r.status, r.error ? { error: r.error } : { ok: true }); });
     }
 
     if (url === "/api/apps/status" && req.method === "GET") {
-      const apps = store.readData().apps;
-      return Promise.all(apps.map((a) => { const port = appPort(a); return port ? probe(port).then((up) => [a.id, up]) : Promise.resolve([a.id, null]); }))
-        .then((rows) => json(res, 200, Object.fromEntries(rows)));
+      const apps = store.readData().apps.filter(isPlainObject);
+      return Promise.all(apps.map((a) => {
+        const port = appPort(a);
+        return port ? probe(port).then((up) => [a.id, up]).catch(() => [a.id, false]) : Promise.resolve([a.id, null]);
+      }))
+        .then((rows) => json(res, 200, Object.fromEntries(rows)))
+        .catch((e) => { if (!res.headersSent) json(res, 500, { error: e.message || "Status check failed." }); });
     }
 
     if (url === "/api/app/start" && req.method === "POST") {
       return readBody(req, res, 1e4, (b) => {
-        const a = store.readData().apps.find((x) => x.id === b.id);
+        const a = store.readData().apps.find((x) => isPlainObject(x) && x.id === b.id);
         if (!a) return json(res, 404, { error: "That app isn't on the board." });
         const p = resolveStart(a);
         if (!startable(p)) return json(res, 404, { error: "The start script wasn't found, or it isn't allowed. It must be a .cmd, .bat, .ps1, .vbs or .exe inside your user folder." });
@@ -395,6 +453,8 @@ const server = http.createServer((req, res) => {
           spawnStart(p);
           if (b.open) openWhenUp(a);
           json(res, 200, { ok: true, starting: true });
+        }).catch((e) => {
+          if (!res.headersSent) json(res, 500, { error: e.message || "Could not start app." });
         });
       });
     }

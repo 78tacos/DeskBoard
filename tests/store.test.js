@@ -354,9 +354,52 @@ test("server.js locks /api/data mtime checks and returns 500 without wiping on c
     const recoveredGet = await httpReq(port, "GET", "/api/data");
     assert.equal(recoveredGet.status, 200);
     assert.equal(recoveredGet.body.data.todos[0].id, "ok");
+
+    // Issue #2: non-object JSON payloads must return 400 without crashing the server
+    for (const [method, endpoint] of [
+      ["POST", "/api/open"],
+      ["POST", "/api/app/start"],
+      ["PUT", "/api/ai/config"],
+      ["POST", "/api/ai/chat"],
+      ["PUT", "/api/data"],
+    ]) {
+      for (const badBody of [null, [], "str", 42]) {
+        const resp = await httpReq(port, method, endpoint, {}, badBody);
+        assert.equal(resp.status, 400, `${method} ${endpoint} with ${JSON.stringify(badBody)} should return 400`);
+      }
+    }
+
+    // Issue #2: PUT /api/data rejects malformed collection shapes and non-object items
+    const badColPut = await httpReq(port, "PUT", "/api/data", { "X-Base-Mtime": String(recoveredGet.body.mtime) }, {
+      todos: "not-an-array"
+    });
+    assert.equal(badColPut.status, 400);
+    const badItemPut = await httpReq(port, "PUT", "/api/data", { "X-Base-Mtime": String(recoveredGet.body.mtime) }, {
+      apps: [null, 123]
+    });
+    assert.equal(badItemPut.status, 400);
+
+    // Issue #2: out-of-range / non-integer app ports must not crash /api/apps/status
+    fs.writeFileSync(
+      path.join(dir, "data.json"),
+      JSON.stringify({
+        apps: [
+          { id: "huge", port: 99999 },
+          { id: "float", port: 3000.5 },
+          { id: "neg", port: -1 },
+          { id: "nan", port: "abc" },
+          { id: "badurl", url: "http://127.0.0.1:99999" },
+        ]
+      }),
+      "utf8"
+    );
+    const statusRes = await httpReq(port, "GET", "/api/apps/status");
+    assert.equal(statusRes.status, 200);
+    assert.deepEqual(statusRes.body, { huge: null, float: null, neg: null, nan: null, badurl: null });
   } finally {
     srv.kill();
     await new Promise((res) => srv.on("close", res));
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
