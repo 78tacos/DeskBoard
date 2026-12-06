@@ -826,7 +826,7 @@
     var o = S.todos.filter(function (x) { return x.id === t.id; })[0];
     if (!o) return;
     o.done = finishing; o.doneAt = finishing ? Date.now() : null;
-    if (follow) { S.todos.push(follow); toast("Next one is due " + dueLabel(follow.due, today).text.toLowerCase() + ".", "Undo", function () { S.todos = S.todos.filter(function (x) { return x.id !== follow.id; }); o.done = false; o.doneAt = null; render(); persist(); }); }
+    if (follow) { S.todos.push(follow); toast("Next one is due " + dueLabel(follow.due, today).text.toLowerCase() + ".", "Undo", function () { S.todos = S.todos.filter(function (x) { return x.id !== follow.id; }); var cur = S.todos.filter(function (x) { return x.id === t.id; })[0]; if (cur) { cur.done = false; cur.doneAt = null; } render(); persist(); }); }
     render();
     persist();
   }
@@ -982,7 +982,7 @@
     var gone = (cl.items || []).filter(function (i) { return i.id === itemId; })[0];
     cl.items = (cl.items || []).filter(function (i) { return i.id !== itemId; });
     touchCl(cl); render(true); persist();
-    if (gone) toast("Removed item", "Undo", function () { cl.items.push(gone); touchCl(cl); render(true); persist(); });
+    if (gone) toast("Removed item", "Undo", function () { var cur = clById(clId); if (!cur) return; cur.items = (cur.items || []).concat([gone]); touchCl(cur); render(true); persist(); });
   }
   function checklistCard(cl, showProject) {
     var items = cl.items || [];
@@ -1314,8 +1314,13 @@
     $("scan-label").textContent = C.scannedAt ? "Scripts and chats scanned " + ageLabel(C.scannedAt) + (C.collecting ? " · scanning now" : "") : "";
     savePrefs();
     if (UI.refocus) {
-      var el = document.querySelector('input[data-cl="' + UI.refocus + '"]');
+      var targetCl = UI.refocus;
       UI.refocus = null;
+      var el = null;
+      var clInputs = document.querySelectorAll("input[data-cl]");
+      for (var i = 0; i < clInputs.length; i++) {
+        if (clInputs[i].dataset.cl === targetCl) { el = clInputs[i]; break; }
+      }
       if (el) el.focus();
     }
   }  document.addEventListener("focusout", function () { if (pending) setTimeout(render, 0); });

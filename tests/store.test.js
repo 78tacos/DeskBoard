@@ -403,3 +403,20 @@ test("server.js locks /api/data mtime checks and returns 500 without wiping on c
   }
 });
 
+test("index.html Undo callbacks re-lookup current state and refocus avoids unescaped selector interpolation", () => {
+  const html = fs.readFileSync(path.join(REPO_DIR, "index.html"), "utf8");
+
+  // Issue #3: toggleTodo Undo must look up current todo in S.todos rather than mutating closed-over `o`
+  assert.doesNotMatch(html, /o\.done\s*=\s*false;\s*o\.doneAt\s*=\s*null;/);
+  assert.match(html, /var cur = S\.todos\.filter\(function \(x\) \{ return x\.id === t\.id; \}\)\[0\];\s*if \(cur\) \{ cur\.done = false; cur\.doneAt = null; \}/);
+
+  // Issue #3: removeItem Undo must look up current checklist via clById(clId) rather than mutating closed-over `cl`
+  assert.doesNotMatch(html, /toast\("Removed item",\s*"Undo",\s*function \(\) \{\s*cl\.items\.push/);
+  assert.match(html, /toast\("Removed item",\s*"Undo",\s*function \(\) \{\s*var cur = clById\(clId\);/);
+
+  // Issue #3: UI.refocus must not interpolate UI.refocus into document.querySelector
+  assert.doesNotMatch(html, /document\.querySelector\('input\[data-cl="' \+ UI\.refocus/);
+  assert.match(html, /document\.querySelectorAll\("input\[data-cl\]"\)/);
+});
+
+
