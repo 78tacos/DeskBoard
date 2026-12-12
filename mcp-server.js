@@ -58,7 +58,7 @@ function summary() {
   const d = store.readData();
   const col = store.readJson(store.FILES.collected, { scripts: [], chats: [], scannedAt: 0 }, { ignoreErrors: true });
   const pname = (id) => (d.projects.find((p) => p.id === id) || {}).name || null;
-  const req = store.readRequests();
+  const req = store.readRequests({ ignoreErrors: true });
   return {
     today: new Date().toISOString().slice(0, 10),
     openTasks: d.todos.filter((t) => !t.done).map((t) => ({ id: t.id, title: t.title, due: t.due || null, priority: t.priority, project: pname(t.project), repeat: t.repeat || "" })),
@@ -73,7 +73,7 @@ function summary() {
 }
 
 function call(name, args) {
-  store.touchHeartbeat();
+  try { store.touchHeartbeat(); } catch (e) { /* heartbeat is best-effort */ }
   if (name === "deskboard_get") return summary();
   if (name === "deskboard_add") {
     if (!COLL.includes(args.collection)) throw new Error("Unknown collection.");

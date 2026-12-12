@@ -14,10 +14,40 @@ const COLS = ["todos", "projects", "attention", "links", "chatmap", "reviews", "
 const RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 const heldLocks = new Map();
+const releasedLocks = new Map();
 let tmpSeq = 0;
 
 function sleepSync(ms) {
   if (ms > 0) Atomics.wait(SLEEP_BUF, 0, 0, Math.ceil(ms));
+}
+
+function writeAllSync(fd, buf) {
+  let offset = 0;
+  while (offset < buf.length) {
+    const written = fs.writeSync(fd, buf, offset, buf.length - offset);
+    if (written <= 0) {
+      const err = new Error("Short write: wrote " + offset + " of " + buf.length + " bytes");
+      err.code = "EIO";
+      throw err;
+    }
+    offset += written;
+  }
+}
+
+function unlinkBestEffort(file) {
+  let delay = 5;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.unlinkSync(file);
+      return true;
+    } catch (e) {
+      if (e.code === "ENOENT") return true;
+      if (!RETRY_CODES.has(e.code)) return false;
+      sleepSync(delay);
+      delay = Math.min(40, delay * 2);
+    }
+  }
+  return false;
 }
 
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
@@ -57,11 +87,9 @@ function withLock(file, fn, opts) {
   let delay = 10;
 
   for (;;) {
+    let fd;
     try {
-      const fd = fs.openSync(lockFile, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
-      try { fs.writeSync(fd, token, 0, "utf8"); }
-      finally { fs.closeSync(fd); }
-      break;
+      fd = fs.openSync(lockFile, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
     } catch (e) {
       if (e.code !== "EEXIST" && !RETRY_CODES.has(e.code)) throw e;
 
@@ -70,11 +98,18 @@ function withLock(file, fn, opts) {
         const st = fs.statSync(lockFile);
         const age = Date.now() - st.mtimeMs;
         let stale = age > staleMs;
-        if (!stale && age > 500) {
+        const orphanToken = releasedLocks.get(lockFile);
+        let isOwnOrphan = false;
+        if (!stale && (orphanToken || age > 500)) {
           try {
             const raw = fs.readFileSync(lockFile, "utf8").trim();
-            const pid = Number(raw.split(":")[0]);
-            if (Number.isInteger(pid) && pid > 0 && !isPidAlive(pid)) stale = true;
+            if (orphanToken && raw === orphanToken) {
+              stale = true;
+              isOwnOrphan = true;
+            } else if (age > 500) {
+              const pid = Number(raw.split(":")[0]);
+              if (Number.isInteger(pid) && pid > 0 && !isPidAlive(pid)) stale = true;
+            }
           } catch (e2) { /* ignore transient read errors while inspecting lock */ }
         }
         if (stale) {
@@ -82,11 +117,23 @@ function withLock(file, fn, opts) {
           try {
             fs.renameSync(lockFile, stalePath);
             try { fs.unlinkSync(stalePath); } catch (e2) { /* ignore */ }
+            if (isOwnOrphan) releasedLocks.delete(lockFile);
             reclaimed = true;
-          } catch (e2) { /* another process reclaimed or released it first */ }
+          } catch (e2) {
+            if (isOwnOrphan) {
+              try {
+                fs.unlinkSync(lockFile);
+                releasedLocks.delete(lockFile);
+                reclaimed = true;
+              } catch (e3) { /* still locked; retry with backoff */ }
+            }
+          }
         }
       } catch (e2) {
-        if (e2.code === "ENOENT") reclaimed = true;
+        if (e2.code === "ENOENT") {
+          releasedLocks.delete(lockFile);
+          reclaimed = true;
+        }
       }
       if (reclaimed) continue;
 
@@ -99,15 +146,38 @@ function withLock(file, fn, opts) {
       const jitter = Math.floor(Math.random() * 5);
       sleepSync(Math.min(remaining, delay + jitter));
       delay = Math.min(50, Math.ceil(delay * 1.5));
+      continue;
     }
+
+    try {
+      writeAllSync(fd, Buffer.from(token, "utf8"));
+    } catch (e) {
+      try { fs.closeSync(fd); } catch (e2) { /* ignore */ }
+      unlinkBestEffort(lockFile);
+      throw e;
+    }
+    try {
+      fs.closeSync(fd);
+    } catch (e) {
+      unlinkBestEffort(lockFile);
+      throw e;
+    }
+    releasedLocks.delete(lockFile);
+    break;
   }
 
   heldLocks.set(lockFile, 1);
   try {
     return fn();
   } finally {
-    heldLocks.delete(lockFile);
-    releaseLock(lockFile, token);
+    let released = false;
+    try {
+      released = releaseLock(lockFile, token);
+    } finally {
+      heldLocks.delete(lockFile);
+    }
+    if (released) releasedLocks.delete(lockFile);
+    else releasedLocks.set(lockFile, token);
   }
 }
 
@@ -116,16 +186,17 @@ function releaseLock(lockFile, token) {
   for (let attempt = 0; attempt < 8; attempt++) {
     try {
       const current = fs.readFileSync(lockFile, "utf8").trim();
-      if (current && current !== token) return; // lock was reclaimed by another process
+      if (current && current !== token) return true; // lock was reclaimed by another process
       fs.unlinkSync(lockFile);
-      return;
+      return true;
     } catch (e) {
-      if (e.code === "ENOENT") return;
-      if (!RETRY_CODES.has(e.code)) return;
+      if (e.code === "ENOENT") return true;
+      if (!RETRY_CODES.has(e.code)) return false;
       sleepSync(delay);
       delay = Math.min(40, delay * 2);
     }
   }
+  return false;
 }
 
 function readFileWithRetry(file, opts) {
@@ -176,7 +247,7 @@ function writeJson(file, obj, opts) {
   try {
     const fd = fs.openSync(tmp, "w", 0o600);
     try {
-      fs.writeSync(fd, Buffer.from(text, "utf8"));
+      writeAllSync(fd, Buffer.from(text, "utf8"));
       try { fs.fsyncSync(fd); } catch (e) { if (e.code !== "EINVAL") throw e; }
     } finally {
       fs.closeSync(fd);
@@ -202,6 +273,7 @@ function writeJson(file, obj, opts) {
 }
 
 const MISSING = Symbol("missing");
+const MAX_UNREADABLE_BACKUPS = 10;
 
 function readData() {
   let d;
@@ -240,7 +312,15 @@ function protectData() {
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) readable = false;
     } catch (e) { readable = false; }
     if (!readable) {
-      fs.writeFileSync(path.join(dir, "data-unreadable-" + n.getFullYear() + pad(n.getMonth() + 1) + pad(n.getDate()) + "-" + pad(n.getHours()) + pad(n.getMinutes()) + pad(n.getSeconds()) + ".json"), raw);
+      const unreadable = fs.readdirSync(dir).filter((x) => /^data-unreadable-\d{8}-\d{6}\.json$/.test(x)).sort();
+      const latest = unreadable[unreadable.length - 1];
+      if (latest && fs.readFileSync(path.join(dir, latest), "utf8") === raw) {
+        unreadable.slice(0, -MAX_UNREADABLE_BACKUPS).forEach((x) => fs.unlinkSync(path.join(dir, x)));
+        return;
+      }
+      const outName = "data-unreadable-" + n.getFullYear() + pad(n.getMonth() + 1) + pad(n.getDate()) + "-" + pad(n.getHours()) + pad(n.getMinutes()) + pad(n.getSeconds()) + ".json";
+      fs.writeFileSync(path.join(dir, outName), raw);
+      fs.readdirSync(dir).filter((x) => /^data-unreadable-\d{8}-\d{6}\.json$/.test(x)).sort().slice(0, -MAX_UNREADABLE_BACKUPS).forEach((x) => fs.unlinkSync(path.join(dir, x)));
       return;
     }
     const file = path.join(dir, "data-" + n.getFullYear() + "-" + pad(n.getMonth() + 1) + "-" + pad(n.getDate()) + ".json");
@@ -277,11 +357,16 @@ function dataMtime() {
 }
 
 // AI requests that Claude Desktop answers (see mcp-server.js). Also records when a session last touched the board.
-function readRequests() {
-  const r = readJson(FILES.requests, MISSING);
-  if (r === MISSING) return { heartbeat: 0, requests: [] };
-  if (!r || typeof r !== "object" || Array.isArray(r)) {
-    throw makeParseError(FILES.requests, "expected a JSON object");
+function readRequests(opts) {
+  let r;
+  try {
+    r = readJson(FILES.requests, MISSING, opts);
+  } catch (e) {
+    if (e && e.code === "EJSONPARSE") return { heartbeat: 0, requests: [] };
+    throw e;
+  }
+  if (r === MISSING || !r || typeof r !== "object" || Array.isArray(r)) {
+    return { heartbeat: 0, requests: [] };
   }
   return { heartbeat: Number(r.heartbeat) || 0, requests: Array.isArray(r.requests) ? r.requests : [] };
 }
