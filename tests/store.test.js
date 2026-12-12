@@ -379,7 +379,7 @@ test("server.js locks /api/data mtime checks and returns 500 without wiping on c
     });
     assert.equal(badItemPut.status, 400);
 
-    // Issue #2: out-of-range / non-integer app ports must not crash /api/apps/status
+    // Issue #2 + review followup: out-of-range / non-integer app ports must not crash or fall back to URL port
     fs.writeFileSync(
       path.join(dir, "data.json"),
       JSON.stringify({
@@ -389,17 +389,195 @@ test("server.js locks /api/data mtime checks and returns 500 without wiping on c
           { id: "neg", port: -1 },
           { id: "nan", port: "abc" },
           { id: "badurl", url: "http://127.0.0.1:99999" },
+          { id: "badport-liveurl", port: 99999, url: "http://127.0.0.1:" + port },
+          { id: "strport-liveurl", port: "abc", url: "http://127.0.0.1:" + port },
+          { id: "zeroport-liveurl", port: 0, url: "http://127.0.0.1:" + port },
+          { id: "blankport-liveurl", port: "", url: "http://127.0.0.1:" + port },
         ]
       }),
       "utf8"
     );
     const statusRes = await httpReq(port, "GET", "/api/apps/status");
     assert.equal(statusRes.status, 200);
-    assert.deepEqual(statusRes.body, { huge: null, float: null, neg: null, nan: null, badurl: null });
+    assert.deepEqual(statusRes.body, {
+      huge: null,
+      float: null,
+      neg: null,
+      nan: null,
+      badurl: null,
+      "badport-liveurl": null,
+      "strport-liveurl": null,
+      "zeroport-liveurl": null,
+      "blankport-liveurl": true,
+    });
+
+    // Review followup: oversized payload completes with HTTP 413 instead of dropping the socket
+    const oversized = await httpReq(port, "POST", "/api/open", {}, { kind: "script", path: "x".repeat(32768) });
+    assert.equal(oversized.status, 413);
+    assert.deepEqual(oversized.body, { error: "Payload too large." });
+
+    // Review followup: corrupt requests.json and config.json do not break /api/ai/status or /api/ai/config repair
+    for (const badContent of ["{broken", "", "[]"]) {
+      fs.writeFileSync(path.join(dir, "requests.json"), badContent, "utf8");
+      fs.writeFileSync(path.join(dir, "config.json"), badContent, "utf8");
+
+      const aiStat = await httpReq(port, "GET", "/api/ai/status");
+      assert.equal(aiStat.status, 200, "GET /api/ai/status must survive corrupt files: " + JSON.stringify(badContent));
+      assert.equal(aiStat.body.configured, false);
+
+      const clearRes = await httpReq(port, "PUT", "/api/ai/config", {}, { clear: true });
+      assert.equal(clearRes.status, 200, "PUT /api/ai/config clear must repair corrupt config: " + JSON.stringify(badContent));
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "config.json"), "utf8")), {});
+
+      fs.writeFileSync(path.join(dir, "config.json"), badContent, "utf8");
+      const saveRes = await httpReq(port, "PUT", "/api/ai/config", {}, { provider: "desktop" });
+      assert.equal(saveRes.status, 200, "PUT /api/ai/config save must repair corrupt config: " + JSON.stringify(badContent));
+      assert.equal(saveRes.body.provider, "desktop");
+      assert.equal(saveRes.body.configured, true);
+    }
   } finally {
     srv.kill();
     await new Promise((res) => srv.on("close", res));
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("writeJson loops until all bytes are written on short writeSync and fails cleanly on zero-byte write", () => {
+  const dir = makeTmpDir();
+  const origWriteSync = fs.writeSync;
+  try {
+    const { store } = loadModules(dir);
+    const target = store.FILES.data;
+    const payload = { todos: [{ id: "1", title: "long ".repeat(40) }] };
+
+    // Simulate short writes of at most 11 bytes per call
+    let writeCalls = 0;
+    fs.writeSync = function shortWrite(fd, buffer, offset, length, position) {
+      if (Buffer.isBuffer(buffer)) {
+        writeCalls++;
+        const chunk = Math.min(length, 11);
+        return origWriteSync.call(fs, fd, buffer, offset, chunk, position);
+      }
+      return origWriteSync.call(fs, fd, buffer, offset, length, position);
+    };
+
+    store.writeJson(target, payload);
+    assert.ok(writeCalls > 10, "expected multiple writeSync iterations");
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")), payload);
+
+    // Zero-byte write must throw and preserve the previous valid file
+    fs.writeSync = function zeroWrite(fd, buffer, offset, length, position) {
+      if (Buffer.isBuffer(buffer)) return 0;
+      return origWriteSync.call(fs, fd, buffer, offset, length, position);
+    };
+    assert.throws(() => store.writeJson(target, { todos: [] }), (err) => err && err.code === "EIO");
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")), payload);
+    assert.equal(fs.readdirSync(dir).filter((f) => f.endsWith(".tmp")).length, 0);
+  } finally {
+    fs.writeSync = origWriteSync;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("withLock cleans up lockfile if writeSync fails and recovers if releaseLock unlink fails", () => {
+  const dir = makeTmpDir();
+  const origWriteSync = fs.writeSync;
+  const origUnlinkSync = fs.unlinkSync;
+  try {
+    const { store } = loadModules(dir);
+    const target = store.FILES.data;
+    const lockFile = path.resolve(target) + ".lock";
+
+    // Failed writeSync (both non-retry EIO and retryable EPERM) must unlink orphan lock immediately
+    for (const code of ["EIO", "EPERM"]) {
+      fs.writeSync = function failWrite() {
+        const err = new Error("simulated " + code);
+        err.code = code;
+        throw err;
+      };
+      assert.throws(
+        () => store.withLock(target, () => {}, { timeoutMs: 200 }),
+        (err) => err && err.code === code
+      );
+      assert.equal(fs.existsSync(lockFile), false, "orphan lockfile must be cleaned up on " + code);
+    }
+    fs.writeSync = origWriteSync;
+
+    // If releaseLock exhausts unlink retries, the next withLock in this process reclaims it immediately
+    let blockedUnlinks = 0;
+    fs.unlinkSync = function failingUnlink(p) {
+      if (path.resolve(String(p)) === lockFile && blockedUnlinks < 8) {
+        blockedUnlinks++;
+        const err = new Error("transient EPERM");
+        err.code = "EPERM";
+        throw err;
+      }
+      return origUnlinkSync.call(fs, p);
+    };
+
+    const first = store.withLock(target, () => "first");
+    assert.equal(first, "first");
+    assert.equal(blockedUnlinks, 8);
+    assert.equal(fs.existsSync(lockFile), true, "lockfile left behind after releaseLock retries exhausted");
+
+    const second = store.withLock(target, () => "second", { timeoutMs: 300, staleMs: 60000 });
+    assert.equal(second, "second");
+    assert.equal(fs.existsSync(lockFile), false);
+  } finally {
+    fs.writeSync = origWriteSync;
+    fs.unlinkSync = origUnlinkSync;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("readData deduplicates identical unreadable backups and caps backup count", () => {
+  const dir = makeTmpDir();
+  try {
+    const { store } = loadModules(dir);
+    const backupDir = path.join(dir, "backups");
+    fs.mkdirSync(backupDir, { recursive: true });
+
+    // Seed 12 older unreadable backups
+    for (let i = 0; i < 12; i++) {
+      const name = "data-unreadable-20260101-0000" + String(i).padStart(2, "0") + ".json";
+      fs.writeFileSync(path.join(backupDir, name), "{old-" + i, "utf8");
+    }
+
+    fs.writeFileSync(store.FILES.data, "{corrupt-a", "utf8");
+    assert.throws(() => store.readData(), (err) => err && err.code === "EJSONPARSE");
+    const afterFirst = fs.readdirSync(backupDir).filter((f) => f.startsWith("data-unreadable-")).sort();
+    assert.equal(afterFirst.length, 10, "unreadable backups must be capped at 10");
+
+    // Repeated reads of identical corrupt data must not create more files
+    for (let i = 0; i < 5; i++) {
+      assert.throws(() => store.readData(), (err) => err && err.code === "EJSONPARSE");
+    }
+    const afterRepeats = fs.readdirSync(backupDir).filter((f) => f.startsWith("data-unreadable-")).sort();
+    assert.deepEqual(afterRepeats, afterFirst);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("corrupt requests.json does not block MCP board tools", () => {
+  for (const badContent of ["", "{broken", "[]", "null"]) {
+    const dir = makeTmpDir();
+    try {
+      const { store, mcp } = loadModules(dir);
+      fs.writeFileSync(store.FILES.requests, badContent, "utf8");
+
+      const added = mcp.call("deskboard_add", { collection: "todos", item: { title: "works" } });
+      assert.equal(added.ok, true);
+      const got = mcp.call("deskboard_get", {});
+      assert.equal(got.openTasks.length, 1);
+      assert.equal(got.openTasks[0].title, "works");
+      const updated = mcp.call("deskboard_update", { collection: "todos", id: added.id, fields: { done: true } });
+      assert.equal(updated.ok, true);
+      const deleted = mcp.call("deskboard_delete", { collection: "todos", id: added.id });
+      assert.equal(deleted.ok, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 
@@ -418,5 +596,4 @@ test("index.html Undo callbacks re-lookup current state and refocus avoids unesc
   assert.doesNotMatch(html, /document\.querySelector\('input\[data-cl="' \+ UI\.refocus/);
   assert.match(html, /document\.querySelectorAll\("input\[data-cl\]"\)/);
 });
-
 

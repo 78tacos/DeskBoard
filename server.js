@@ -19,13 +19,15 @@ const PROVIDERS = ["openai", "anthropic", "claude-code", "desktop"];
 const ALLOWED_HOSTS = new Set(["127.0.0.1:" + PORT, "localhost:" + PORT]);
 
 /* ---------- AI config (config.json, never sent to the browser) ---------- */
-function readConfig() {
-  const cfg = store.readJson(store.FILES.config, {});
-  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
-    const err = new Error("Failed to parse config.json: expected a JSON object");
-    err.code = "EJSONPARSE";
-    throw err;
+function readConfig(opts) {
+  let cfg;
+  try {
+    cfg = store.readJson(store.FILES.config, {}, opts);
+  } catch (e) {
+    if (e && e.code === "EJSONPARSE") return {};
+    throw e;
   }
+  if (!isPlainObject(cfg)) return {};
   return cfg;
 }
 function writeConfig(cfg) { store.withLock(store.FILES.config, () => store.writeJson(store.FILES.config, cfg)); }
@@ -47,10 +49,10 @@ function findClaudeExe() {
 }
 
 function aiStatus() {
-  const a = readConfig().ai || {};
+  const a = readConfig({ ignoreErrors: true }).ai || {};
   const type = a.provider || "";
   const ready = PROVIDERS.includes(type) && (type === "claude-code" || type === "desktop" ? true : !!a.baseUrl && !!a.model);
-  const reqs = store.readRequests();
+  const reqs = store.readRequests({ ignoreErrors: true });
   return {
     provider: type,
     baseUrl: a.baseUrl || "",
@@ -266,13 +268,14 @@ function validPort(v) {
 }
 function appPort(a) {
   if (!isPlainObject(a)) return 0;
-  const explicit = validPort(a.port);
-  if (explicit) return explicit;
+  if (a.port !== undefined && a.port !== null && !(typeof a.port === "string" && a.port.trim() === "")) {
+    return validPort(a.port);
+  }
   if (typeof a.url === "string" && a.url) {
     try {
       const u = new URL(a.url);
       if (/^(127\.0\.0\.1|localhost)$/.test(u.hostname)) {
-        return u.port ? validPort(u.port) : (u.protocol === "https:" ? 443 : 80);
+        return u.port ? validPort(u.port) : (u.protocol === "https:" ? 443 : u.protocol === "http:" ? 80 : 0);
       }
     } catch (e) { /* no url */ }
   }
@@ -358,8 +361,13 @@ function readBody(req, res, limit, cb) {
     raw += c;
     if (raw.length > limit) {
       tooLarge = true;
-      json(res, 413, { error: "Payload too large." });
-      req.destroy();
+      raw = "";
+      res.writeHead(413, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        Connection: "close"
+      });
+      res.end(JSON.stringify({ error: "Payload too large." }));
     }
   });
   req.on("end", () => {
