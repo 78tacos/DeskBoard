@@ -595,5 +595,28 @@ test("index.html Undo callbacks re-lookup current state and refocus avoids unesc
   // Issue #3: UI.refocus must not interpolate UI.refocus into document.querySelector
   assert.doesNotMatch(html, /document\.querySelector\('input\[data-cl="' \+ UI\.refocus/);
   assert.match(html, /document\.querySelectorAll\("input\[data-cl\]"\)/);
+
+  // appCard Open links must validate scheme via safeUrl
+  assert.doesNotMatch(html, /if \(st === true && a\.url\) buttons\.push/);
+  assert.doesNotMatch(html, /if \(a\.url && st !== true && !\(a\.start && local\)\) buttons\.push/);
+  assert.match(html, /if \(st === true && safeUrl\(a\.url\)\) buttons\.push/);
+  assert.match(html, /if \(safeUrl\(a\.url\) && st !== true && !\(a\.start && local\)\) buttons\.push/);
+});
+
+test("deskboard_update rejects unsafe url schemes for links and apps", () => {
+  const dir = makeTmpDir();
+  try {
+    const { mcp } = loadModules(dir);
+    const link = mcp.call("deskboard_add", { collection: "links", item: { title: "Doc", url: "https://example.com" } });
+    assert.throws(() => mcp.call("deskboard_update", { collection: "links", id: link.id, fields: { url: "javascript:alert(1)" } }), /http\(s\) url/i);
+    assert.throws(() => mcp.call("deskboard_update", { collection: "links", id: link.id, fields: { url: "" } }), /http\(s\) url/i);
+    assert.equal(mcp.call("deskboard_update", { collection: "links", id: link.id, fields: { url: "https://example.org" } }).ok, true);
+
+    const app = mcp.call("deskboard_add", { collection: "apps", item: { name: "App", url: "http://127.0.0.1:8080" } });
+    assert.throws(() => mcp.call("deskboard_update", { collection: "apps", id: app.id, fields: { url: "javascript:alert(1)" } }), /http:\/\/ or https:\/\//i);
+    assert.equal(mcp.call("deskboard_update", { collection: "apps", id: app.id, fields: { url: "" } }).ok, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 

@@ -97,6 +97,8 @@ function call(name, args) {
       const item = (d[args.collection] || []).find((x) => x.id === args.id);
       if (!item) throw new Error("No item with that id.");
       const fields = Object.assign({}, args.fields || {});
+      if (args.collection === "links" && "url" in fields && !/^https?:\/\//i.test(fields.url || "")) throw new Error("A link needs an http(s) url.");
+      if (args.collection === "apps" && "url" in fields && fields.url && !/^https?:\/\//i.test(fields.url)) throw new Error("An app url must start with http:// or https://.");
       if (args.collection === "checklists") { if ("items" in fields) fields.items = normItems(fields.items); fields.updatedAt = Date.now(); }
       Object.assign(item, fields, { id: item.id });
       return { ok: true };
