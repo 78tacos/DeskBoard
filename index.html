@@ -1687,10 +1687,10 @@
     var local = LOCAL_URL.test(a.url || "");
     var pn = projName(a.project);
     var buttons = [];
-    if (st === true && a.url) buttons.push(h("a", { class: "btn small primary", href: a.url, target: "_blank", rel: "noopener noreferrer", text: "Open" }));
+    if (st === true && safeUrl(a.url)) buttons.push(h("a", { class: "btn small primary", href: a.url, target: "_blank", rel: "noopener noreferrer", text: "Open" }));
     else if (a.start && local) buttons.push(h("button", { class: "btn small primary", type: "button", text: "Start and open", disabled: starting, onclick: function () { startApp(a, true); } }));
     if (a.start && st !== true) buttons.push(h("button", { class: "btn small", type: "button", text: "Start", disabled: starting, onclick: function () { startApp(a, false); } }));
-    if (a.url && st !== true && !(a.start && local)) buttons.push(h("a", { class: "btn small", href: a.url, target: "_blank", rel: "noopener noreferrer", text: "Open" }));
+    if (safeUrl(a.url) && st !== true && !(a.start && local)) buttons.push(h("a", { class: "btn small", href: a.url, target: "_blank", rel: "noopener noreferrer", text: "Open" }));
     if (a.start) buttons.push(h("button", { class: "btn small", type: "button", text: "Show script", onclick: function () { openLink("app-script", { id: a.id }); } }));
     return h("div", { class: "app-card" },
       h("div", { class: "app-top" },

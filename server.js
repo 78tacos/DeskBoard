@@ -224,7 +224,7 @@ function openThing(b) {
   const data = store.readData();
   const kind = b.kind;
   if (kind === "project-folder" || kind === "project-code") {
-    const pr = data.projects.find((p) => p.id === b.id);
+    const pr = data.projects.find((p) => isPlainObject(p) && p.id === b.id);
     const dir = pr && pr.path ? collector.absProject(pr.path) : "";
     if (!dir || !safePath(dir) || !fs.existsSync(dir)) return { status: 404, error: "That project's folder wasn't found. Set its path in data.json." };
     if (kind === "project-folder") { launch("explorer.exe", [dir]); return { status: 200 }; }
@@ -234,20 +234,20 @@ function openThing(b) {
     return { status: 200 };
   }
   if (kind === "script") {
-    const s = readCollected().scripts.find((x) => x.path === b.path);
+    const s = readCollected().scripts.find((x) => isPlainObject(x) && x.path === b.path);
     if (!s || !safePath(s.path) || !fs.existsSync(s.path)) return { status: 404, error: "That script isn't on disk any more." };
     launch("explorer.exe", ["/select," + s.path]);
     return { status: 200 };
   }
   if (kind === "task-link") {
-    const t = data.todos.find((x) => x.id === b.id);
+    const t = data.todos.find((x) => isPlainObject(x) && x.id === b.id);
     const p = t && t.link;
     if (!p || /^https?:\/\//i.test(p) || !safePath(p) || !fs.existsSync(p)) return { status: 404, error: "That path wasn't found." };
     launch("explorer.exe", [fs.statSync(p).isDirectory() ? p : "/select," + p]);
     return { status: 200 };
   }
   if (kind === "app-script") {
-    const p = resolveStart(data.apps.find((x) => x.id === b.id));
+    const p = resolveStart(data.apps.find((x) => isPlainObject(x) && x.id === b.id));
     if (!startable(p)) return { status: 404, error: "That start script wasn't found." };
     launch("explorer.exe", ["/select," + p]);
     return { status: 200 };
@@ -320,8 +320,16 @@ function resolveStart(a) {
 }
 // Only scripts and programs inside the user's own folder, with plain paths, may be started.
 function startable(p) {
-  return !!p && /^[A-Za-z]:\\[^"<>|*?&^%\r\n]*$/.test(p) && p.toLowerCase().startsWith(os.homedir().toLowerCase() + "\\") &&
-    START_EXT.includes(path.extname(p).toLowerCase()) && fs.existsSync(p);
+  if (!p || !/^[A-Za-z]:\\[^"<>|*?&^%\r\n]*$/.test(p)) return false;
+  if (!START_EXT.includes(path.extname(p).toLowerCase())) return false;
+  try {
+    const homeReal = fs.realpathSync(os.homedir()).replace(/[\\/]+$/, "").toLowerCase();
+    const real = fs.realpathSync(p);
+    if (!/^[A-Za-z]:\\[^"<>|*?&^%\r\n]*$/.test(real)) return false;
+    return real.toLowerCase().startsWith(homeReal + "\\") && START_EXT.includes(path.extname(real).toLowerCase());
+  } catch (e) {
+    return false;
+  }
 }
 function spawnStart(p) {
   const opts = { cwd: path.dirname(p), detached: true, stdio: "ignore", windowsHide: true };
